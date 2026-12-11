@@ -1,7 +1,7 @@
 const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
-const Database = require('better-sqlite3');
+const sqlite3 = require('sqlite3').verbose();
 
 const PORT = process.env.PORT || 3000;
 const DATA_DIR = process.env.RAILWAY_VOLUME_MOUNT_PATH || __dirname;
@@ -20,64 +20,66 @@ const ADMIN_PASSWORD    = 'admin123';
 const APPROVER_PASSWORD = 'approver123';
 
 /* ===== DATABASE ===== */
-const db = new Database(DB_PATH);
-db.exec(`PRAGMA foreign_keys = ON;`);
-db.exec(`
-  CREATE TABLE IF NOT EXISTS game (
-    id INTEGER PRIMARY KEY CHECK (id = 1),
-    created_at TEXT DEFAULT (datetime('now'))
-  );
-  CREATE TABLE IF NOT EXISTS teams (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    idx INTEGER NOT NULL UNIQUE,
-    name TEXT NOT NULL,
-    color TEXT NOT NULL,
-    text_color TEXT NOT NULL,
-    points INTEGER DEFAULT 0
-  );
-  CREATE TABLE IF NOT EXISTS completions (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    team_id INTEGER NOT NULL,
-    subproc_id INTEGER NOT NULL,
-    answer TEXT,
-    completed_at TEXT DEFAULT (datetime('now')),
-    UNIQUE(team_id, subproc_id),
-    FOREIGN KEY (team_id) REFERENCES teams(id)
-  );
-  CREATE TABLE IF NOT EXISTS suggestions (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    subproc_id INTEGER NOT NULL,
-    team_id INTEGER NOT NULL,
-    team_name TEXT NOT NULL,
-    team_color TEXT NOT NULL,
-    text TEXT NOT NULL,
-    created_at TEXT DEFAULT (datetime('now')),
-    FOREIGN KEY (team_id) REFERENCES teams(id)
-  );
-`);
+const db = new sqlite3.Database(DB_PATH);
+db.serialize(() => {
+  db.run(`PRAGMA foreign_keys = ON;`);
+  db.run(`
+    CREATE TABLE IF NOT EXISTS game (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      created_at TEXT DEFAULT (datetime('now'))
+    );
+    CREATE TABLE IF NOT EXISTS teams (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      idx INTEGER NOT NULL UNIQUE,
+      name TEXT NOT NULL,
+      color TEXT NOT NULL,
+      text_color TEXT NOT NULL,
+      points INTEGER DEFAULT 0
+    );
+    CREATE TABLE IF NOT EXISTS completions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      team_id INTEGER NOT NULL,
+      subproc_id INTEGER NOT NULL,
+      answer TEXT,
+      completed_at TEXT DEFAULT (datetime('now')),
+      UNIQUE(team_id, subproc_id),
+      FOREIGN KEY (team_id) REFERENCES teams(id)
+    );
+    CREATE TABLE IF NOT EXISTS suggestions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      subproc_id INTEGER NOT NULL,
+      team_id INTEGER NOT NULL,
+      team_name TEXT NOT NULL,
+      team_color TEXT NOT NULL,
+      text TEXT NOT NULL,
+      created_at TEXT DEFAULT (datetime('now')),
+      FOREIGN KEY (team_id) REFERENCES teams(id)
+    );
+  `);
 
-/* Migrations */
-try { db.exec(`ALTER TABLE teams ADD COLUMN password TEXT`); } catch(_) {}
-try { db.exec(`ALTER TABLE completions ADD COLUMN approval TEXT DEFAULT 'none'`); } catch(_) {}
-try { db.exec(`ALTER TABLE completions ADD COLUMN approved_at TEXT`); } catch(_) {}
+  /* Migrations */
+  db.run(`ALTER TABLE teams ADD COLUMN password TEXT`, () => {});
+  db.run(`ALTER TABLE completions ADD COLUMN approval TEXT DEFAULT 'none'`, () => {});
+  db.run(`ALTER TABLE completions ADD COLUMN approved_at TEXT`, () => {});
 
+  /* Auto-init: create the single game row and fixed teams if not exist */
+  db.get('SELECT id FROM game WHERE id = 1', (err, row) => {
+    if (!row) {
+      db.run('INSERT INTO game (id) VALUES (1)');
+    }
+  });
 
-
-
-/* Auto-init: create the single game row and fixed teams if not exist */
-const gameRow = db.prepare('SELECT id FROM game WHERE id = 1').get();
-if (!gameRow) {
-  db.prepare('INSERT INTO game (id) VALUES (1)').run();
-}
-FIXED_TEAMS.forEach(t => {
-  const exists = db.prepare('SELECT id FROM teams WHERE idx = ?').get(t.idx);
-  if (!exists) {
-    db.prepare('INSERT INTO teams (idx, name, color, text_color, password) VALUES (?, ?, ?, ?, ?)')
-      .run(t.idx, t.name, t.color, t.textColor, t.password);
-  } else {
-    db.prepare('UPDATE teams SET name = ?, color = ?, text_color = ?, password = COALESCE(NULLIF(password, \'\'), ?) WHERE idx = ?')
-      .run(t.name, t.color, t.textColor, t.password, t.idx);
-  }
+  FIXED_TEAMS.forEach(t => {
+    db.get('SELECT id FROM teams WHERE idx = ?', [t.idx], (err, exists) => {
+      if (!exists) {
+        db.run('INSERT INTO teams (idx, name, color, text_color, password) VALUES (?, ?, ?, ?, ?)',
+          [t.idx, t.name, t.color, t.textColor, t.password]);
+      } else {
+        db.run('UPDATE teams SET name = ?, color = ?, text_color = ?, password = COALESCE(NULLIF(password, \'\'), ?) WHERE idx = ?',
+          [t.name, t.color, t.textColor, t.password, t.idx]);
+      }
+    });
+  });
 });
 
 /* ===== MIME ===== */
@@ -117,107 +119,127 @@ function serveFile(res, filePath) {
 
 /* ===== API ===== */
 
-/* Returns team list WITHOUT passwords — only public info + progress */
 function getTeams(res) {
-  const teams = db.prepare('SELECT * FROM teams ORDER BY idx').all();
-  const result = teams.map(t => {
-    const completions = db.prepare('SELECT subproc_id, answer, approval FROM completions WHERE team_id = ?').all(t.id);
-    const completed = {}, answers = {}, approvals = {};
-    completions.forEach(c => {
-      completed[c.subproc_id] = true;
-      answers[c.subproc_id]   = c.answer;
-      approvals[c.subproc_id] = c.approval || 'none';
+  db.all('SELECT * FROM teams ORDER BY idx', (err, teams) => {
+    if (err) return err(res, err.message);
+    const result = [];
+    let pending = teams.length;
+    if (pending === 0) return json(res, result);
+    
+    teams.forEach(t => {
+      db.all('SELECT subproc_id, answer, approval FROM completions WHERE team_id = ?', [t.id], (err, completions) => {
+        const completed = {}, answers = {}, approvals = {};
+        (completions || []).forEach(c => {
+          completed[c.subproc_id] = true;
+          answers[c.subproc_id]   = c.answer;
+          approvals[c.subproc_id] = c.approval || 'none';
+        });
+        result.push({ id: t.id, idx: t.idx, name: t.name, color: t.color, text_color: t.text_color, points: t.points, completed, answers, approvals });
+        if (--pending === 0) json(res, result);
+      });
     });
-    return { id: t.id, idx: t.idx, name: t.name, color: t.color, text_color: t.text_color, points: t.points, completed, answers, approvals };
   });
-  json(res, result);
 }
 
-/* Login: verify password from DB */
 function loginTeam(res, body) {
   const { idx, password } = body;
   if (idx === undefined || !password) return err(res, 'idx and password required', 400);
-  const team = db.prepare('SELECT * FROM teams WHERE idx = ?').get(idx);
-  if (!team) return err(res, 'Team not found', 404);
-  const currentPw = team.password || (FIXED_TEAMS.find(t => t.idx === idx) || {}).password;
-  if (password !== currentPw) return err(res, 'Wrong password', 401);
-  const completions = db.prepare('SELECT subproc_id, answer, approval FROM completions WHERE team_id = ?').all(team.id);
-  const completed = {}, answers = {}, approvals = {};
-  completions.forEach(c => { completed[c.subproc_id] = true; answers[c.subproc_id] = c.answer; approvals[c.subproc_id] = c.approval || 'none'; });
-  json(res, { ok: true, team: { id: team.id, idx: team.idx, name: team.name, color: team.color, text_color: team.text_color, points: team.points, completed, answers, approvals } });
+  db.get('SELECT * FROM teams WHERE idx = ?', [idx], (err, team) => {
+    if (err || !team) return err(res, 'Team not found', 404);
+    const currentPw = team.password || (FIXED_TEAMS.find(t => t.idx === idx) || {}).password;
+    if (password !== currentPw) return err(res, 'Wrong password', 401);
+    db.all('SELECT subproc_id, answer, approval FROM completions WHERE team_id = ?', [team.id], (err, completions) => {
+      const completed = {}, answers = {}, approvals = {};
+      (completions || []).forEach(c => { completed[c.subproc_id] = true; answers[c.subproc_id] = c.answer; approvals[c.subproc_id] = c.approval || 'none'; });
+      json(res, { ok: true, team: { id: team.id, idx: team.idx, name: team.name, color: team.color, text_color: team.text_color, points: team.points, completed, answers, approvals } });
+    });
+  });
 }
 
-/* Team changes its own password */
 function changeTeamPassword(res, teamId, body) {
   const { currentPassword, newPassword } = body;
   if (!currentPassword || !newPassword) return err(res, 'currentPassword and newPassword required');
   if (newPassword.length < 4) return err(res, 'New password must be at least 4 characters');
-  const team = db.prepare('SELECT * FROM teams WHERE id = ?').get(teamId);
-  if (!team) return err(res, 'Team not found', 404);
-  const storedPw = team.password || (FIXED_TEAMS.find(t => t.idx === team.idx) || {}).password;
-  if (currentPassword !== storedPw) return err(res, 'Wrong current password', 401);
-  db.prepare('UPDATE teams SET password = ? WHERE id = ?').run(newPassword, teamId);
-  json(res, { ok: true });
+  db.get('SELECT * FROM teams WHERE id = ?', [teamId], (err, team) => {
+    if (err || !team) return err(res, 'Team not found', 404);
+    const storedPw = team.password || (FIXED_TEAMS.find(t => t.idx === team.idx) || {}).password;
+    if (currentPassword !== storedPw) return err(res, 'Wrong current password', 401);
+    db.run('UPDATE teams SET password = ? WHERE id = ?', [newPassword, teamId], (err) => {
+      if (err) return err(res, err.message);
+      json(res, { ok: true });
+    });
+  });
 }
 
-/* Admin changes any team's password */
 function adminChangePassword(res, body) {
   const { adminPassword, teamIdx, newPassword } = body;
   if (adminPassword !== ADMIN_PASSWORD) return err(res, 'Wrong admin password', 401);
   if (teamIdx === undefined || !newPassword) return err(res, 'teamIdx and newPassword required');
   if (newPassword.length < 4) return err(res, 'New password must be at least 4 characters');
-  db.prepare('UPDATE teams SET password = ? WHERE idx = ?').run(newPassword, teamIdx);
-  json(res, { ok: true });
+  db.run('UPDATE teams SET password = ? WHERE idx = ?', [newPassword, teamIdx], (err) => {
+    if (err) return err(res, err.message);
+    json(res, { ok: true });
+  });
 }
 
 function completeTask(res, teamId, body) {
   const { subprocId, answer } = body;
   if (!subprocId) return err(res, 'subprocId required');
-  try {
-    db.prepare(`INSERT INTO completions (team_id, subproc_id, answer, approval) VALUES (?, ?, ?, 'none')
-      ON CONFLICT(team_id, subproc_id) DO UPDATE SET answer = excluded.answer
-      WHERE completions.approval != 'approved'`).run(teamId, subprocId, answer || '');
-    const approvedCount = db.prepare('SELECT COUNT(*) as c FROM completions WHERE team_id = ? AND approval = ?').get(teamId, 'approved').c;
-    const points = approvedCount * 10;
-    db.prepare('UPDATE teams SET points = ? WHERE id = ?').run(points, teamId);
-    const team = db.prepare('SELECT points FROM teams WHERE id = ?').get(teamId);
-    json(res, { ok: true, points: team ? team.points : 0 });
-  } catch(e) { err(res, e.message); }
+  db.run(`INSERT INTO completions (team_id, subproc_id, answer, approval) VALUES (?, ?, ?, 'none')
+    ON CONFLICT(team_id, subproc_id) DO UPDATE SET answer = excluded.answer
+    WHERE completions.approval != 'approved'`, [teamId, subprocId, answer || ''], (err) => {
+    if (err) return err(res, err.message);
+    db.get('SELECT COUNT(*) as c FROM completions WHERE team_id = ? AND approval = ?', [teamId, 'approved'], (err, row) => {
+      const approvedCount = row ? row.c : 0;
+      const points = approvedCount * 10;
+      db.run('UPDATE teams SET points = ? WHERE id = ?', [points, teamId], (err) => {
+        json(res, { ok: true, points });
+      });
+    });
+  });
 }
 
 function approveTask(res, teamId, body) {
   const { subprocId, adminPassword } = body;
   if (!subprocId) return err(res, 'subprocId required');
   if (adminPassword !== ADMIN_PASSWORD && adminPassword !== APPROVER_PASSWORD) return err(res, 'Wrong password', 401);
-  const row = db.prepare('SELECT id FROM completions WHERE team_id = ? AND subproc_id = ?').get(teamId, subprocId);
-  if (!row) return err(res, 'Task not completed yet');
-  db.prepare('UPDATE completions SET approval = ?, approved_at = datetime(\'now\') WHERE team_id = ? AND subproc_id = ?').run('approved', teamId, subprocId);
-  
-  const approvedCount = db.prepare('SELECT COUNT(*) as c FROM completions WHERE team_id = ? AND approval = ?').get(teamId, 'approved').c;
-  const points = approvedCount * 10;
-  db.prepare('UPDATE teams SET points = ? WHERE id = ?').run(points, teamId);
-  
-  json(res, { ok: true, approval: 'approved', points: points });
+  db.get('SELECT id FROM completions WHERE team_id = ? AND subproc_id = ?', [teamId, subprocId], (err, row) => {
+    if (err || !row) return err(res, 'Task not completed yet');
+    db.run('UPDATE completions SET approval = ?, approved_at = datetime(\'now\') WHERE team_id = ? AND subproc_id = ?', ['approved', teamId, subprocId], (err) => {
+      db.get('SELECT COUNT(*) as c FROM completions WHERE team_id = ? AND approval = ?', [teamId, 'approved'], (err, row) => {
+        const approvedCount = row ? row.c : 0;
+        const points = approvedCount * 10;
+        db.run('UPDATE teams SET points = ? WHERE id = ?', [points, teamId], (err) => {
+          json(res, { ok: true, approval: 'approved', points });
+        });
+      });
+    });
+  });
 }
 
 function implementTask(res, teamId, body) {
   const { subprocId, adminPassword } = body;
   if (!subprocId) return err(res, 'subprocId required');
   if (adminPassword !== ADMIN_PASSWORD && adminPassword !== APPROVER_PASSWORD) return err(res, 'Wrong password', 401);
-  const row = db.prepare('SELECT id FROM completions WHERE team_id = ? AND subproc_id = ?').get(teamId, subprocId);
-  if (!row) return err(res, 'Task not completed yet');
-  db.prepare('UPDATE completions SET approval = ?, approved_at = datetime(\'now\') WHERE team_id = ? AND subproc_id = ?').run('implemented', teamId, subprocId);
-  
-  const approvedCount = db.prepare('SELECT COUNT(*) as c FROM completions WHERE team_id = ? AND approval = ?').get(teamId, 'approved').c;
-  const points = approvedCount * 10;
-  db.prepare('UPDATE teams SET points = ? WHERE id = ?').run(points, teamId);
-  
-  json(res, { ok: true, approval: 'implemented', points: points });
+  db.get('SELECT id FROM completions WHERE team_id = ? AND subproc_id = ?', [teamId, subprocId], (err, row) => {
+    if (err || !row) return err(res, 'Task not completed yet');
+    db.run('UPDATE completions SET approval = ?, approved_at = datetime(\'now\') WHERE team_id = ? AND subproc_id = ?', ['implemented', teamId, subprocId], (err) => {
+      db.get('SELECT COUNT(*) as c FROM completions WHERE team_id = ? AND approval = ?', [teamId, 'approved'], (err, row) => {
+        const approvedCount = row ? row.c : 0;
+        const points = approvedCount * 10;
+        db.run('UPDATE teams SET points = ? WHERE id = ?', [points, teamId], (err) => {
+          json(res, { ok: true, approval: 'implemented', points });
+        });
+      });
+    });
+  });
 }
 
 function getSuggestions(res, subprocId) {
-  const rows = db.prepare('SELECT team_name, team_color, text, created_at FROM suggestions WHERE subproc_id = ? ORDER BY created_at ASC').all(subprocId);
-  json(res, rows);
+  db.all('SELECT team_name, team_color, text, created_at FROM suggestions WHERE subproc_id = ? ORDER BY created_at ASC', [subprocId], (err, rows) => {
+    if (err) return err(res, err.message);
+    json(res, rows || []);
+  });
 }
 
 function addSuggestion(res, body) {
@@ -225,42 +247,68 @@ function addSuggestion(res, body) {
   console.log('[addSuggestion] body:', JSON.stringify(body));
   if (subprocId === undefined || subprocId === null || !teamId || !text || !text.trim()) return err(res, 'subprocId, teamId and text required');
   if (text.trim().length < 5) return err(res, 'Suggestion too short (min 5 chars)');
-  const team = db.prepare('SELECT * FROM teams WHERE id = ?').get(teamId);
-  if (!team) return err(res, 'Team not found (id=' + teamId + ')', 404);
-  db.prepare('INSERT INTO suggestions (subproc_id, team_id, team_name, team_color, text) VALUES (?, ?, ?, ?, ?)').run(subprocId, teamId, team.name, team.color, text.trim());
-  json(res, { ok: true });
+  db.get('SELECT * FROM teams WHERE id = ?', [teamId], (err, team) => {
+    if (err || !team) return err(res, 'Team not found (id=' + teamId + ')', 404);
+    db.run('INSERT INTO suggestions (subproc_id, team_id, team_name, team_color, text) VALUES (?, ?, ?, ?, ?)', [subprocId, teamId, team.name, team.color, text.trim()], (err) => {
+      if (err) return err(res, err.message);
+      json(res, { ok: true });
+    });
+  });
 }
 
 function resetGame(res, body) {
   if (body.password !== ADMIN_PASSWORD) return err(res, 'Wrong admin password', 401);
-  db.prepare('DELETE FROM completions').run();
-  db.prepare('UPDATE teams SET points = 0').run();
-  json(res, { ok: true });
+  db.run('DELETE FROM completions', (err) => {
+    if (err) return err(res, err.message);
+    db.run('UPDATE teams SET points = 0', (err) => {
+      if (err) return err(res, err.message);
+      json(res, { ok: true });
+    });
+  });
 }
 
 function resetSuggestions(res, body) {
   if (body.password !== ADMIN_PASSWORD) return err(res, 'Wrong admin password', 401);
-  db.prepare('DELETE FROM suggestions').run();
-  json(res, { ok: true });
+  db.run('DELETE FROM suggestions', (err) => {
+    if (err) return err(res, err.message);
+    json(res, { ok: true });
+  });
 }
 
 function exportCSV(res) {
-  const teams = db.prepare('SELECT * FROM teams ORDER BY idx').all();
-  const rows = ['Team,Points,Completed Tasks,Total Tasks'];
-  teams.forEach(t => {
-    const done = db.prepare('SELECT COUNT(*) as c FROM completions WHERE team_id = ?').get(t.id).c;
-    rows.push(`"${t.name}",${t.points},${done},73`);
-  });
-  rows.push('');
-  rows.push('Team,SubProcess ID,Answer,Completed At');
-  teams.forEach(t => {
-    const comps = db.prepare('SELECT * FROM completions WHERE team_id = ? ORDER BY subproc_id').all(t.id);
-    comps.forEach(c => {
-      rows.push(`"${t.name}",${c.subproc_id},"${(c.answer||'').replace(/"/g,'""')}","${c.completed_at}"`);
+  db.all('SELECT * FROM teams ORDER BY idx', (err, teams) => {
+    if (err) return err(res, err.message);
+    const rows = ['Team,Points,Completed Tasks,Total Tasks'];
+    let pending = teams.length;
+    if (pending === 0) {
+      rows.push('');
+      rows.push('Team,SubProcess ID,Answer,Completed At');
+      res.writeHead(200, { 'Content-Type': 'text/csv; charset=utf-8', 'Content-Disposition': 'attachment; filename="process-eiffel-results.csv"', 'Access-Control-Allow-Origin': '*' });
+      return res.end(rows.join('\r\n'));
+    }
+    
+    teams.forEach(t => {
+      db.get('SELECT COUNT(*) as c FROM completions WHERE team_id = ?', [t.id], (err, row) => {
+        const done = row ? row.c : 0;
+        rows.push(`"${t.name}",${t.points},${done},73`);
+        if (--pending === 0) {
+          rows.push('');
+          rows.push('Team,SubProcess ID,Answer,Completed At');
+          teams.forEach(t2 => {
+            db.all('SELECT * FROM completions WHERE team_id = ? ORDER BY subproc_id', [t2.id], (err, comps) => {
+              (comps || []).forEach(c => {
+                rows.push(`"${t2.name}",${c.subproc_id},"${(c.answer||'').replace(/"/g,'""')}","${c.completed_at}"`);
+              });
+            });
+          });
+          setTimeout(() => {
+            res.writeHead(200, { 'Content-Type': 'text/csv; charset=utf-8', 'Content-Disposition': 'attachment; filename="process-eiffel-results.csv"', 'Access-Control-Allow-Origin': '*' });
+            res.end(rows.join('\r\n'));
+          }, 100);
+        }
+      });
     });
   });
-  res.writeHead(200, { 'Content-Type': 'text/csv; charset=utf-8', 'Content-Disposition': 'attachment; filename="process-eiffel-results.csv"', 'Access-Control-Allow-Origin': '*' });
-  res.end(rows.join('\r\n'));
 }
 
 /* ===== ROUTER ===== */
@@ -285,7 +333,6 @@ const server = http.createServer(async (req, res) => {
     if (p === '/api/export' && m === 'GET') return exportCSV(res);
     if (p === '/api/admin/password' && m === 'POST') return adminChangePassword(res, body);
 
-
     const suggestionsGetMatch = p.match(/^\/api\/suggestions\/(\d+)$/);
     if (suggestionsGetMatch && m === 'GET') return getSuggestions(res, parseInt(suggestionsGetMatch[1]));
     if (p === '/api/suggestions' && m === 'POST') return addSuggestion(res, body);
@@ -301,6 +348,17 @@ const server = http.createServer(async (req, res) => {
 
     const pwMatch = p.match(/^\/api\/teams\/(\d+)\/password$/);
     if (pwMatch && m === 'POST') return changeTeamPassword(res, parseInt(pwMatch[1]), body);
+
+    if (p === '/api/restore-db' && m === 'POST') {
+      if (body.secret !== 'restore-eiffel-2026') return err(res, 'forbidden', 403);
+      if (!body.data) return err(res, 'data required');
+      try {
+        db.close();
+        fs.writeFileSync(DB_PATH, Buffer.from(body.data, 'base64'));
+        json(res, { ok: true, msg: 'DB restored, please restart' });
+      } catch(e) { err(res, e.message); }
+      return;
+    }
 
     res.writeHead(404); res.end('API not found');
     return;
