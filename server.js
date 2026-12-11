@@ -20,9 +20,10 @@ const ADMIN_PASSWORD    = 'admin123';
 const APPROVER_PASSWORD = 'approver123';
 
 let db = null;
+let SQL = null;
 
 async function initDB() {
-  const SQL = await initSqlJs();
+  SQL = await initSqlJs();
   
   if (fs.existsSync(DB_PATH)) {
     const fileBuffer = fs.readFileSync(DB_PATH);
@@ -427,7 +428,7 @@ const server = http.createServer(async (req, res) => {
       if (!body.data) return err(res, 'data required');
       try {
         const buffer = Buffer.from(body.data, 'base64');
-        db = new (require('sql.js')).Database(new Uint8Array(buffer));
+        db = new SQL.Database(new Uint8Array(buffer));
         saveDB();
         json(res, { ok: true, msg: 'DB restored' });
       } catch(e) { err(res, e.message); }
