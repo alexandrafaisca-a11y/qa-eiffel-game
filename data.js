@@ -1,4 +1,4 @@
-onst GAME_DATA = {
+Const GAME_DATA = {
   fases: [
     {
       id: "A",
