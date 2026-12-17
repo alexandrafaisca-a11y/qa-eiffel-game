@@ -432,6 +432,7 @@ server.on('error', e => {
 
 process.on('SIGINT',  () => { pool.end(); process.exit(0); });
 process.on('SIGTERM', () => { pool.end(); process.exit(0); });
-process.on('uncaughtException', e => console.error('Error:', e.message));
+process.on('uncaughtException', e => console.error('Error:', e.message, e.stack));
 
-initDB().then(() => tryListen(PORT));
+console.log('DATABASE_URL:', process.env.DATABASE_URL ? 'SET' : 'NOT SET');
+initDB().then(() => tryListen(PORT)).catch(e => console.error('initDB failed:', e.message, e.stack));
